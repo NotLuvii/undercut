@@ -344,7 +344,7 @@ const places = (n: number) => { const r = Math.abs(n).toFixed(1).replace('.0', '
 
 function callHtml(c: Call, end: Race) {
   const k = ownCars(setup).indexOf(c.car), name = end.cars[c.car].name, flag = c.flag === 'SC' ? ' behind the safety car' : c.flag === 'VSC' ? ' under the virtual safety car' : ''
-  const title = c.kind === 'stop' ? `${name} stops for ${low(c.tyre!)}s${flag}` : `${name} stays out${flag}`
+  const title = c.kind === 'stop' ? `${name} stops for ${low(c.tyre!)}s${flag}` : c.stayedOn ? `${name} stays on ${low(c.stayedOn)}s for ${c.stayedFor! + 1} laps ${isDry(c.stayedOn) || needFor(script.wet[c.lap]) !== 'dry' ? 'on a wet track' : 'on a dry track'}` : `${name} stays out${flag}`
   const alt = optionText(c.best, c.lap, c.kind === 'stayed')
   const avg = Math.abs(c.judgement) < 0.05 ? `On average ${alt} does just as well.` : c.judgement > 0 ? `On average this beats the best alternative, ${alt}, by ${places(c.judgement)}.` : `On average ${alt} does better, by ${places(c.judgement)}.`
   const here = c.outcome === 0 ? `In this race, ${alt} would have meant the same finish.` : `In this race, ${alt} would have meant ${ordinal(c.best.here)}, ${places(c.outcome)} ${c.outcome > 0 ? 'worse' : 'better'}.`

@@ -1,5 +1,5 @@
 import { anotherFuture, grid, LEVEL_TEAM, pitWall, placeOf, runOn, trackOf, type Flag, type Order, type Race, type Script, type Setup, type Strategist } from './race'
-import { DRY, isDry, type Tyre } from './tyres'
+import { DRY, isDry, needFor, wetCost, type Tyre } from './tyres'
 
 /** Everything the player did: orders by lap, then by car. */
 export type Log = Record<number, Record<number, Order>>
@@ -10,6 +10,8 @@ export type Verdict = 'right-paid' | 'right-unlucky' | 'wrong-lucky' | 'wrong-co
 export interface Option { tyre: Tyre | null; wait: number; average: number; here: number }
 export interface Call {
   car: number; lap: number; kind: 'stop' | 'stayed'; tyre: Tyre | null; flag: Flag; rain: boolean
+  /** Set when the call was to stay on tyres the weather had made wrong: which ones, and for how many laps. */
+  stayedOn?: Tyre; stayedFor?: number
   chosen: Option; best: Option
   /** Finishing place in this very race, had the stop come on each of these laps instead. */
   curve: { lap: number; place: number }[]
@@ -53,10 +55,38 @@ export function par(p: Played, runs = 100): Par[] {
   return own.map((car, k) => ({ car, place: placeOf(end, car, true), average: sum[k], autopilot: placeOf(auto, car, true) }))
 }
 
-/** The decisions worth looking at again: every stop, and every safety car you stayed out for. */
-export function findCalls(p: Played): Pick<Call, 'car' | 'lap' | 'kind' | 'tyre' | 'flag' | 'rain'>[] {
-  const L = trackOf(p.setup).laps, out: Pick<Call, 'car' | 'lap' | 'kind' | 'tyre' | 'flag' | 'rain'>[] = []
+const WAITS = [1, 2, 4, 6, 8]
+const EARLIER = [2, 5, 9]
+
+type Found = Pick<Call, 'car' | 'lap' | 'kind' | 'tyre' | 'flag' | 'rain' | 'stayedOn' | 'stayedFor'>
+const suits = (t: Tyre, wet: number) => needFor(wet) === (isDry(t) ? 'dry' : t)
+
+/** Long spells on tyres the track had turned against, costing more than the stop would have. */
+function wrongTyres(p: Played, car: number): Found[] {
+  const track = trackOf(p.setup), L = track.laps, { wet, raining, flags } = p.script, out: Found[] = []
+  for (let lap = 1; lap < L; lap++) {
+    const t = p.states[lap].cars[car].tyre
+    if (suits(t, wet[lap]) || p.states[lap].cars[car].out) continue
+    let to = lap, lost = 0
+    for (; to < L && p.states[to + 1].cars[car].tyre === t && !suits(t, wet[to]); to++) {
+      const need = needFor(wet[to]); lost += (wetCost(t, wet[to]) - wetCost(need === 'dry' ? 'M' : need, wet[to])) * track.baseLap
+    }
+    // A stop that came a little late is judged as a stop. This is for one that came far too late, or never.
+    if (lost > track.pitLoss * 1.5 && (to - lap > Math.max(...EARLIER) || to === L)) {
+      const at = Math.min(lap + 1, L - 2)
+      out.push({ car, lap: at, kind: 'stayed', tyre: null, flag: flags[at + 1] ?? null, rain: raining[at], stayedOn: t, stayedFor: Math.max(1, to - at) })
+    }
+    lap = Math.max(lap, to)
+  }
+  return out
+}
+
+/** The decisions worth looking at again: every stop, every safety car you stayed out for, and staying on the wrong tyres. */
+export function findCalls(p: Played): Found[] {
+  const L = trackOf(p.setup).laps, out: Found[] = []
   for (const car of ownCars(p.setup)) {
+    const wrong = wrongTyres(p, car)
+    out.push(...wrong)
     for (const s of p.states[L].cars[car].stops)
       out.push({ car, lap: s.lap, kind: 'stop', tyre: s.tyre, flag: p.script.flags[s.lap + 1] ?? null, rain: p.script.raining[s.lap] })
     for (let lap = 6; lap < L - 6; lap++) {
@@ -65,14 +95,12 @@ export function findCalls(p: Played): Pick<Call, 'car' | 'lap' | 'kind' | 'tyre'
       let to = lap; while (p.script.flags[to + 1] === flag) to++
       const c = p.states[lap].cars[car]
       if (c.stint < 6 || !isDry(c.tyre) || p.states[L].cars[car].stops.some((s) => s.lap >= lap && s.lap < to)) continue
+      if (wrong.some((w) => lap >= w.lap - 1 && lap <= w.lap + w.stayedFor!)) continue
       out.push({ car, lap, kind: 'stayed', tyre: null, flag, rain: p.script.raining[lap] })
     }
   }
   return out.sort((a, b) => a.lap - b.lap || a.car - b.car)
 }
-
-const WAITS = [1, 2, 4, 6, 8]
-const EARLIER = [2, 5, 9]
 
 export function judge(p: Played, call: ReturnType<typeof findCalls>[number], runs = 60): Call {
   const { setup, script, log } = p, L = trackOf(setup).laps, { car, lap } = call
@@ -81,11 +109,12 @@ export function judge(p: Played, call: ReturnType<typeof findCalls>[number], run
   const nextStop = stops.find((s) => s > lap), lastStop = [...stops].reverse().find((s) => s < lap) ?? 0
 
   // What was open to you at that moment: each tyre now, or staying out a while longer.
-  const kinds: Tyre[] = call.tyre && !isDry(call.tyre) ? [...new Set<Tyre>([call.tyre, 'I', 'W'])] : DRY.filter((t) => me.free || me.used.includes(t) === false || t === call.tyre || new Set(me.used).size > 1 || L - lap > 12)
+  const track = needFor(script.wet[lap])
+  const kinds: Tyre[] = call.stayedOn && track !== 'dry' ? ['I', 'W'] : call.tyre && !isDry(call.tyre) ? [...new Set<Tyre>([call.tyre, 'I', 'W'])] : DRY.filter((t) => me.free || me.used.includes(t) === false || t === call.tyre || new Set(me.used).size > 1 || L - lap > 12)
   const options: Omit<Option, 'average' | 'here'>[] = [
     ...kinds.map((tyre) => ({ tyre, wait: 0 })),
     ...(call.kind === 'stop' && !me.puncture ? WAITS.filter((w) => lap + w <= L - 2).map((wait) => ({ tyre: call.tyre, wait })) : []),
-    ...(call.kind === 'stayed' ? [{ tyre: null, wait: 3 }] : []),
+    ...(call.kind === 'stayed' ? [{ tyre: null, wait: call.stayedFor ?? 3 }] : []),
   ]
 
   // On average: the same moment, played out with many different kinds of luck, sensibly from then on.
